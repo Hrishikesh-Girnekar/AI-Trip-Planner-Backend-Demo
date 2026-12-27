@@ -214,7 +214,7 @@ tripSchema.methods.calculateTotalCost = function () {
       currency: this.preferences.budget.currency || "USD",
     };
   }
-  return this.save();
+  return this.itinerary.totalCost;
 };
 
 
