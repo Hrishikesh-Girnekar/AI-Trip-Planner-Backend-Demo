@@ -1,9 +1,73 @@
+require("dotenv").config();
 const winston = require("winston");
 const morgan = require("morgan");
 
+const NODE_ENV = process.env.NODE_ENV || "development";
+const configuredLevel = process.env.LOG_LEVEL || "info";
+const validLevels = new Set(["error", "warn", "info", "http", "verbose", "debug", "silly"]);
+const logLevel = validLevels.has(configuredLevel) ? configuredLevel : "info";
+
+const sensitiveKeys =
+  /(?:authorization|cookie|password|passcode|secret|refresh.?token|access.?token|api.?key|credit.?card|card.?number|cvv|pin)/i;
+
+const redactSensitiveData = (value, seen = new WeakSet()) => {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (typeof value !== "object") {
+    return value;
+  }
+
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveData(item, seen));
+  }
+
+  const redacted = {};
+  for (const [key, item] of Object.entries(value)) {
+    redacted[key] = sensitiveKeys.test(key)
+      ? "[REDACTED]"
+      : redactSensitiveData(item, seen);
+  }
+  return redacted;
+};
+
+const normalizeError = (error) => {
+  if (!error) {
+    return null;
+  }
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+      code: error.code,
+      statusCode: error.statusCode,
+    };
+  }
+  if (typeof error === "object") {
+    return redactSensitiveData(error);
+  }
+  return { message: String(error) };
+};
+
+const safeStringify = (value) => {
+  try {
+    const serialized = JSON.stringify(redactSensitiveData(value));
+    return serialized === undefined ? "[Unable to serialize]" : serialized;
+  } catch (_error) {
+    return "[Unable to serialize]";
+  }
+};
+
+// Winston logger configuration
 const logger = winston.createLogger({
-  level: process.env.LOG_LEVEL || "info",
-  defaultMeta: { service: "ai-trip-planner" },
+  level: logLevel,
   format: winston.format.combine(
     winston.format.timestamp(),
     winston.format.errors({ stack: true }),
@@ -11,37 +75,46 @@ const logger = winston.createLogger({
   ),
   transports: [
     new winston.transports.Console({
-      format: winston.format.combine(
-        winston.format.colorize(),
-        winston.format.simple()
-      ),
+      format:
+        NODE_ENV === "production"
+          ? winston.format.json()
+          : winston.format.combine(
+              winston.format.colorize(),
+              winston.format.simple()
+            ),
     }),
   ],
 });
 
-// Logtail is optional. A configured token must not prevent the app from starting
-// when the optional transport packages have not been installed.
-if (process.env.NODE_ENV === "production" && process.env.LOGTAIL_TOKEN) {
+// Optional external logging. The server only enables it when both packages and
+// the token are available, and never crashes if either is unavailable.
+if (NODE_ENV === "production" && process.env.LOGTAIL_TOKEN) {
   try {
     const { Logtail } = require("@logtail/node");
     const { LogtailTransport } = require("@logtail/winston");
+
     const logtail = new Logtail(process.env.LOGTAIL_TOKEN);
-    logger.add(new LogtailTransport(logtail, { level: "info" }));
+    logger.add(
+      new LogtailTransport(logtail, {
+        level: logLevel,
+      })
+    );
   } catch (error) {
-    logger.warn("Logtail transport is unavailable; using console logging", {
-      error: error.message,
+    logger.warn("External Logtail logging could not be initialized", {
+      error: normalizeError(error),
     });
   }
 }
 
-const getRequestPath = (req) => {
-  const rawUrl = req.originalUrl || req.url || "";
-  try {
-    return new URL(rawUrl, "http://localhost").pathname;
-  } catch {
-    return rawUrl.split("?", 1)[0];
-  }
-};
+// Morgan HTTP request logging
+const morganFormat = (_tokens, req, res) =>
+  JSON.stringify({
+    type: "http",
+    method: req.method,
+    url: req.path,
+    status: res.statusCode,
+    ip: req.ip,
+  });
 
 // Do not put query-string values in logs; they can contain credentials or tokens.
 morgan.token("safe-url", getRequestPath);
@@ -53,20 +126,35 @@ const morganLogger = morgan(
     stream: {
       write: (message) => logger.info(message.trim(), { type: "http" }),
     },
-    skip: (req) => getRequestPath(req) === "/api/health" || getRequestPath(req) === "/favicon.ico",
-  }
-);
+  },
+  skip: (req) => {
+    // Skip logging for health check endpoints
+    return req.url === "/api/health" || req.url === "/favicon.ico";
+  },
+});
 
 const errorLogger = (err, req, res, next) => {
-  logger.error("Unhandled error", {
-    message: err?.message || String(err),
-    ...(err?.stack && { stack: err.stack }),
-    path: getRequestPath(req),
+  const errorInfo = {
+    error: normalizeError(err),
+    url: req.url,
     method: req.method,
     ip: req.ip,
-    userAgent: req.get?.("User-Agent"),
-    userId: req.user?.id,
-  });
+    userAgent: req.get("User-Agent"),
+    timestamp: new Date().toISOString(),
+    body: redactSensitiveData(req.body),
+    params: redactSensitiveData(req.params),
+    query: redactSensitiveData(req.query),
+  };
+
+  // Log user ID if available
+  if (req.user) {
+    errorInfo.userId =
+      typeof req.user.id === "string"
+        ? req.user.id
+        : req.user.id?.toString();
+  }
+
+  logger.error("Unhandled error:", errorInfo);
   next(err);
 };
 
@@ -80,13 +168,27 @@ const requestLogger = (req, res, next) => {
 
     logger.warn("Slow request detected", {
       method: req.method,
-      path: getRequestPath(req),
+      url: req.path || req.url.split("?")[0],
       status: res.statusCode,
-      durationMs,
+      durationMs: duration,
       ip: req.ip,
-      userAgent: req.get?.("User-Agent"),
-      userId: req.user?.id,
-    });
+      userAgent: req.get("User-Agent"),
+      timestamp: new Date().toISOString(),
+    };
+
+    if (req.user) {
+      logData.userId =
+        typeof req.user.id === "string"
+          ? req.user.id
+          : req.user.id?.toString();
+    }
+
+    // Log slow requests
+    if (duration > 1000) {
+      logger.warn("Slow request detected:", logData);
+    } else {
+      logger.info("Request completed:", logData);
+    }
   });
   next();
 };
@@ -120,8 +222,9 @@ const dbLogger = {
     logger.info("Database operation", {
       collection,
       operation,
-      query: serializeForLog(query),
-      duration: formatDuration(duration),
+      query: safeStringify(query),
+      durationMs: Number.isFinite(duration) ? duration : null,
+      timestamp: new Date().toISOString(),
     });
   },
 
@@ -129,8 +232,9 @@ const dbLogger = {
     logger.warn("Slow database query", {
       collection,
       operation,
-      query: serializeForLog(query),
-      duration: formatDuration(duration),
+      query: safeStringify(query),
+      durationMs: Number.isFinite(duration) ? duration : null,
+      timestamp: new Date().toISOString(),
     });
   },
 };
@@ -141,7 +245,7 @@ const aiLogger = {
       model,
       promptLength: typeof prompt === "string" ? prompt.length : 0,
       tokens,
-      duration: formatDuration(duration),
+      durationMs: Number.isFinite(duration) ? duration : null,
       estimatedCost: cost,
     });
   },
@@ -150,7 +254,8 @@ const aiLogger = {
     logger.error("AI request failed", {
       model,
       promptLength: typeof prompt === "string" ? prompt.length : 0,
-      error: error?.message || String(error),
+      error: normalizeError(error),
+      timestamp: new Date().toISOString(),
     });
   },
 };
@@ -162,4 +267,6 @@ module.exports = {
   requestLogger,
   dbLogger,
   aiLogger,
+  redactSensitiveData,
+  normalizeError,
 };
