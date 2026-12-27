@@ -1,13 +1,12 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
-const helmet = require("helmet");
 const compression = require("compression");
-const rateLimit = require("express-rate-limit");
 const cookieParser = require("cookie-parser");
 const http = require("http");
 const socketIo = require("socket.io");
 const path = require("path");
+const crypto = require("crypto");
 require("dotenv").config();
 
 // Import middleware
@@ -21,11 +20,30 @@ const {
 
 const app = express();
 const server = http.createServer(app);
+const shutdownTimeout = 10_000;
+const clientBuildPath =
+  process.env.CLIENT_BUILD_PATH ||
+  path.resolve(__dirname, "../client/build");
+
+const allowedOrigins = [
+  "https://ai-trip-planner-frontend-one.vercel.app",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+  "http://localhost:5173",
+  ...(process.env.FRONTEND_URL
+    ? process.env.FRONTEND_URL.split(",").map((origin) => origin.trim()).filter(Boolean)
+    : []),
+];
+
+const isAllowedOrigin = (origin) => !origin || allowedOrigins.includes(origin);
 
 // Initialize Socket.IO
 const io = socketIo(server, {
   cors: {
-    origin: "https://ai-trip-planner-frontend-one.vercel.app" || "http://localhost:3000",
+    origin: (origin, callback) => {
+      callback(null, isAllowedOrigin(origin));
+    },
+    credentials: true,
     methods: ["GET", "POST"],
   },
 });
@@ -79,7 +97,12 @@ const aiRoutes = require("./routes/ai");
 
 // Enhanced CORS configuration
 const corsOptions = {
-  origin: ["https://ai-trip-planner-frontend-one.vercel.app","http://localhost:3000", "http://127.0.0.1:3000","http://localhost:5173"],
+  origin: (origin, callback) => {
+    if (isAllowedOrigin(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Origin not allowed by CORS"));
+  },
   credentials: true,
   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
@@ -92,7 +115,7 @@ app.use(cors(corsOptions));
 app.use(
   express.json({
     limit: "10mb",
-    verify: (req, res, buf) => {
+    verify: (req, _res, buf) => {
       req.rawBody = buf;
     },
   })
@@ -108,7 +131,7 @@ app.set("trust proxy", 1);
 app.use(
   "/uploads",
   express.static("uploads", {
-    setHeaders: (res, path) => {
+    setHeaders: (res) => {
       res.set("X-Content-Type-Options", "nosniff");
       res.set("Cache-Control", "public, max-age=31536000");
     },
@@ -117,12 +140,23 @@ app.use(
 
 // Health check endpoint
 app.get("/api/health", (req, res) => {
-  res.status(200).json({
-    status: "OK",
-    message: "AI Trip Planner API is running",
+  const databaseReady = mongoose.connection.readyState === 1;
+  const statusCode = databaseReady || process.env.NODE_ENV !== "production" ? 200 : 503;
+
+  res.status(statusCode).json({
+    status: statusCode === 200 ? "OK" : "Unavailable",
+    message: statusCode === 200
+      ? "AI Trip Planner API is running"
+      : "Database is unavailable",
     timestamp: new Date().toISOString(),
     version: process.env.npm_package_version || "1.0.0",
     environment: process.env.NODE_ENV,
+    database:
+      mongoose.connection.readyState === 1
+        ? "connected"
+        : mongoose.connection.readyState === 2
+          ? "connecting"
+          : "disconnected",
   });
 });
 
@@ -135,9 +169,12 @@ app.use("/api/ai", aiRoutes);
 
 // Enhanced error handling middleware
 app.use(errorLogger);
-app.use((err, req, res, next) => {
-  const errorId =
-    Date.now().toString(36) + Math.random().toString(36).substr(2);
+app.use((err, req, res, _next) => {
+  if (res.headersSent) {
+    return _next(err);
+  }
+
+  const errorId = crypto.randomBytes(12).toString("hex");
 
   logger.error("Application error:", {
     errorId,
@@ -209,11 +246,11 @@ app.use((err, req, res, next) => {
 
 // Serve static assets in production
 if (process.env.NODE_ENV === "production") {
-  app.use(express.static(path.join(__dirname, "../client/build")));
+  app.use(express.static(clientBuildPath));
 }
 
 // 404 handler
-app.use("*", (req, res) => {
+app.use((req, res) => {
   // Return 404 for API routes or if not in production
   if (
     req.originalUrl.startsWith("/api") ||
@@ -233,69 +270,92 @@ app.use("*", (req, res) => {
   }
 
   // Serve React app for all other routes in production
-  res.sendFile(path.resolve(__dirname, "../client/build", "index.html"));
+  res.sendFile(path.resolve(clientBuildPath, "index.html"));
 });
 
 // MongoDB connection with enhanced options
 const connectDB = async () => {
-  try {
-    const mongoOptions = {
-      maxPoolSize: 10,
-      serverSelectionTimeoutMS: 5000,
-      socketTimeoutMS: 45000,
-      bufferCommands: false,
-    };
+  const mongoOptions = {
+    maxPoolSize: 10,
+    serverSelectionTimeoutMS: 5000,
+    socketTimeoutMS: 45000,
+    bufferCommands: false,
+  };
 
-    const mongoURI = process.env.MONGODB_URI_PROD || process.env.MONGODB_URI;
+  const mongoURI =
+    process.env.NODE_ENV === "production"
+      ? process.env.MONGODB_URI_PROD || process.env.MONGODB_URI
+      : process.env.MONGODB_URI || process.env.MONGODB_URI_PROD;
 
-    if (!mongoURI) {
-      throw new Error("MongoDB URI not configured");
-    }
-
-    const conn = await mongoose.connect(mongoURI, mongoOptions);
-
-    logger.info("MongoDB connected successfully:", {
-      host: conn.connection.host,
-      database: conn.connection.name,
-      readyState: conn.connection.readyState,
-    });
-
-    // MongoDB event listeners
-    mongoose.connection.on("error", (err) => {
-      logger.error("MongoDB connection error:", err);
-    });
-
-    mongoose.connection.on("disconnected", () => {
-      logger.warn("MongoDB disconnected");
-    });
-
-    mongoose.connection.on("reconnected", () => {
-      logger.info("MongoDB reconnected");
-    });
-  } catch (error) {
-    logger.error("MongoDB connection failed:", error);
-    process.exit(1);
+  if (!mongoURI) {
+    throw new Error("MongoDB URI not configured");
   }
+
+  const conn = await mongoose.connect(mongoURI, mongoOptions);
+
+  logger.info("MongoDB connected successfully:", {
+    host: conn.connection.host,
+    database: conn.connection.name,
+    readyState: conn.connection.readyState,
+  });
+
+  mongoose.connection.on("error", (err) => {
+    logger.error("MongoDB connection error:", err);
+  });
+
+  mongoose.connection.on("disconnected", () => {
+    logger.warn("MongoDB disconnected");
+  });
+
+  mongoose.connection.on("reconnected", () => {
+    logger.info("MongoDB reconnected");
+  });
 };
 
 // Graceful shutdown handling
+let isShuttingDown = false;
+
 const gracefulShutdown = async (signal) => {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+
   logger.info(`Received ${signal}, shutting down gracefully`);
 
+  const forceExitTimer = setTimeout(() => {
+    logger.error("Graceful shutdown timed out");
+    process.exit(1);
+  }, shutdownTimeout);
+  forceExitTimer.unref();
+
   try {
-    // Close server
-    server.close(() => {
-      logger.info("HTTP server closed");
+    await new Promise((resolve) => {
+      server.close((error) => {
+        if (error) {
+          logger.error("HTTP server close error:", error);
+        } else {
+          logger.info("HTTP server closed");
+        }
+        resolve();
+      });
     });
 
-    // Close Socket.IO
-    io.close(() => {
-      logger.info("Socket.IO server closed");
+    await new Promise((resolve) => {
+      io.close((error) => {
+        if (error) {
+          logger.error("Socket.IO close error:", error);
+        } else {
+          logger.info("Socket.IO server closed");
+        }
+        resolve();
+      });
     });
 
-    // Close MongoDB connection
-    await mongoose.connection.close();
-    logger.info("MongoDB connection closed");
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.connection.close();
+      logger.info("MongoDB connection closed");
+    }
 
     process.exit(0);
   } catch (error) {
@@ -311,45 +371,61 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 // Handle uncaught exceptions
 process.on("uncaughtException", (err) => {
   logger.error("Uncaught Exception:", err);
+  gracefulShutdown("uncaughtException").catch(() => process.exit(1));
 });
 
-process.on("unhandledRejection", (reason, promise) => {
-  logger.error("Unhandled Rejection at:", promise, "reason:", reason);
-  console.error("Unhandled Rejection:", reason);
+process.on("unhandledRejection", (reason) => {
+  logger.error("Unhandled Rejection:", reason);
+  gracefulShutdown("unhandledRejection").catch(() => process.exit(1));
 });
 
 // Start server
-const PORT = process.env.PORT || 5000;
+const PORT = Number.parseInt(process.env.PORT || "5000", 10);
+
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error(`Invalid PORT: ${process.env.PORT}`);
+}
 
 const startServer = async () => {
   try {
-    // Connect to MongoDB (optional for development)
     try {
       await connectDB();
     } catch (mongoError) {
-      logger.warn("MongoDB connection failed:", mongoError.message);
       if (process.env.NODE_ENV === "production") {
-        throw mongoError; // Fail in production if MongoDB is not available
+        throw mongoError;
       }
+      logger.warn("MongoDB connection failed; continuing in development:", {
+        message: mongoError.message,
+      });
     }
 
-    // Start HTTP server
-    server.listen(PORT, () => {
-      console.log(`\n🚀 Server running on http://localhost:${PORT}`);
-      console.log(`📊 Environment: ${process.env.NODE_ENV}`);
-      console.log(`🔗 API: http://localhost:${PORT}/api`);
-      console.log(`✅ Health: http://localhost:${PORT}/api/health\n`);
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(PORT, () => {
+        server.off("error", reject);
+        logger.info("Server started", {
+          port: PORT,
+          environment: process.env.NODE_ENV || "development",
+          api: `http://localhost:${PORT}/api`,
+          health: `http://localhost:${PORT}/api/health`,
+        });
+        resolve();
+      });
     });
   } catch (error) {
     logger.error("Failed to start server:", error);
-    process.exit(1);
+    throw error;
   }
 };
 
-// Handle startup
-startServer().catch((error) => {
-  logger.error("Startup error:", error);
-  process.exit(1);
-});
+if (require.main === module) {
+  startServer().catch((error) => {
+    logger.error("Startup error:", error);
+    process.exit(1);
+  });
+}
+
+app.startServer = startServer;
+app.server = server;
 
 module.exports = app;
