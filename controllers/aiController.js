@@ -1,4 +1,5 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
+
 const Trip = require("../models/Trip");
 const { protect } = require("../middleware/auth");
 const { logger } = require("../middleware/logging");
